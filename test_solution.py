@@ -1,4 +1,5 @@
 import asyncio
+import importlib.util
 import os
 from pathlib import Path
 
@@ -33,7 +34,18 @@ from idp_invoice_pipeline import (
     run_idp_pipeline,
 )
 from inference_service import app as inference_app
+from mlops_reproducible_pipeline import (
+    compute_psi,
+    generate_aiot_dataset,
+    run_reproducible_training,
+    validate_dataset,
+)
 from model_evaluation_report import run_full_evaluation_pipeline
+from onnx_optimization_benchmark import (
+    affine_quantize_dequantize,
+    compute_structured_pruning_stats,
+    run_onnx_optimization_benchmark,
+)
 from pilot_config import audit_pilot_compose, load_secret
 from transformer_text_classifier import scaled_dot_product_attention
 
@@ -332,3 +344,74 @@ def test_pilot_deployment_secrets_and_compose_security(
     bad_issues = audit_pilot_compose(bad_compose)
     assert any("internal: true" in msg for msg in bad_issues)
     assert any("redis-cache" in msg and "ports" in msg for msg in bad_issues)
+
+
+def test_mlops_reproducible_pipeline_and_drift(tmp_path: Path) -> None:
+    """13. Kiểm thử MLOps: Data Validation, Tái lập 100%, MLflow Registry và Data Drift PSI."""
+    # 1. Data Validation Test: bắt lỗi NaN
+    bad_df = generate_aiot_dataset(n_samples=50, seed=42)
+    bad_df.loc[0, "temperature_c"] = float("nan")
+    with pytest.raises(ValueError, match="NaN"):
+        validate_dataset(bad_df)
+
+    # 2. Smoke Test + Reproducibility Test: chạy 2 lần cùng seed phải ra kết quả giống hệt nhau
+    db_uri = f"sqlite:///{tmp_path / 'mlflow_test.db'}"
+    res_1 = run_reproducible_training(
+        n_samples=400,
+        seed=42,
+        n_estimators=20,
+        max_depth=4,
+        min_pr_auc=0.30,
+        tracking_uri=db_uri,
+        metrics_path=tmp_path / "metrics_1.json",
+    )
+    res_2 = run_reproducible_training(
+        n_samples=400,
+        seed=42,
+        n_estimators=20,
+        max_depth=4,
+        min_pr_auc=0.30,
+        tracking_uri=db_uri,
+        metrics_path=tmp_path / "metrics_2.json",
+    )
+
+    assert res_1["pr_auc"] == res_2["pr_auc"]
+    assert res_1["brier_score"] == res_2["brier_score"]
+    assert res_1["passed_gate"] is True
+    assert res_1["passed_behavior"] is True
+    assert res_1["registered_version"] == "1"
+    assert res_2["registered_version"] == "2"
+
+    # 3. Data Drift Test: phân phối giống nhau có PSI == 0, lệch +12°C phải báo CRITICAL_DRIFT
+    base_df = generate_aiot_dataset(n_samples=500, seed=42, temp_shift=0.0)
+    assert compute_psi(base_df["temperature_c"].to_numpy(), base_df["temperature_c"].to_numpy()) == 0.0
+    assert res_1["drift_report"]["temperature_c"]["status"] == "CRITICAL_DRIFT"
+
+
+def test_onnx_optimization_quantization_and_benchmark(tmp_path: Path) -> None:
+    """14. Kiểm thử toán học Lượng tử hóa Affine, Structured Pruning và Xuất/Benchmark ONNX."""
+    # 1. Kiểm chứng toán học Affine Quantization (bài tính tay Tầng 3)
+    vec = np.array([0.00, 0.42, 1.18, 2.35, 3.00], dtype=np.float32)
+    q_res = affine_quantize_dequantize(vec)
+    assert q_res["zero_point"] == -128
+    assert q_res["quantized"] == [-128, -92, -28, 72, 127]
+    assert q_res["max_abs_error"] < 0.006
+
+    # 2. Kiểm chứng Structured Pruning 50% + INT8 (bài tính tay Tầng 3)
+    p_res = compute_structured_pruning_stats()
+    assert p_res["params_orig"] == 75456.0
+    assert p_res["params_pruned"] == 19296.0
+    assert p_res["compression_ratio"] > 15.0
+
+    # 3. Kiểm thử xuất ONNX + Dynamic Batching + INT8 Quantization (khi có torch/onnxruntime)
+    has_deps = all(importlib.util.find_spec(pkg) is not None for pkg in ("torch", "onnx", "onnxruntime"))
+    if has_deps:
+        report = run_onnx_optimization_benchmark(
+            output_dir=tmp_path / "onnx_artifacts",
+            warmup=3,
+            runs=10,
+        )
+        assert report["model_sizes_kb"]["onnx_int8_kb"] < report["model_sizes_kb"]["onnx_fp32_kb"]
+        assert report["benchmarks"]["batch_1"]["fp32_max_abs_diff"] < 1e-4
+        assert report["benchmarks"]["batch_32"]["fp32_max_abs_diff"] < 1e-4
+        assert report["benchmarks"]["batch_32"]["onnx_fp32"]["throughput_samples_per_sec"] > 0
