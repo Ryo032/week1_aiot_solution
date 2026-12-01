@@ -26,6 +26,12 @@ from aiot_pkg import (
     validate_reading,
 )
 from cv_clip_zeroshot import clip_zeroshot_classify
+from cv_realtime_pipeline import (
+    ByteTrackLite,
+    Detection,
+    compute_iou_matrix,
+    run_cv_pipeline_demo,
+)
 from cv_yolo_custom import compute_iou, generate_custom_yolo_dataset
 from idp_invoice_pipeline import (
     InvoiceData,
@@ -415,3 +421,34 @@ def test_onnx_optimization_quantization_and_benchmark(tmp_path: Path) -> None:
         assert report["benchmarks"]["batch_1"]["fp32_max_abs_diff"] < 1e-4
         assert report["benchmarks"]["batch_32"]["fp32_max_abs_diff"] < 1e-4
         assert report["benchmarks"]["batch_32"]["onnx_fp32"]["throughput_samples_per_sec"] > 0
+
+
+def test_cv_realtime_tracking_and_stream_pipeline(tmp_path: Path) -> None:
+    """15. Kiểm thử IoU, ByteTrack cứu che khuất, Đếm vượt vạch, Chống bão cảnh báo và Frame Dropping."""
+    # 1. Kiểm chứng IoU (bài tính tay Tầng 3: [0,0,100,100] vs [50,0,150,100] -> IoU = 1/3)
+    box_a = np.array([[0.0, 0.0, 100.0, 100.0]], dtype=np.float32)
+    box_b = np.array([[50.0, 0.0, 150.0, 100.0]], dtype=np.float32)
+    iou = compute_iou_matrix(box_a, box_b)
+    assert abs(float(iou[0, 0]) - (1.0 / 3.0)) < 1e-4
+
+    # 2. Kiểm chứng ByteTrack 2 vòng cứu vật thể bị che khuất (conf = 0.28) không bị nhảy ID
+    tracker = ByteTrackLite(high_thresh=0.50, low_thresh=0.10, iou_thresh=0.30)
+    t_f1 = tracker.update([Detection(bbox=(400.0, 100.0, 500.0, 300.0), conf=0.90)])
+    assert len(t_f1) == 1
+    orig_id = t_f1[0].track_id
+
+    t_f2 = tracker.update([Detection(bbox=(420.0, 100.0, 500.0, 300.0), conf=0.28)])
+    assert len(t_f2) == 1
+    assert t_f2[0].track_id == orig_id
+
+    # 3. Kiểm chứng kịch bản end-to-end: 0 ID switch, đếm đúng 2 người, bắn đúng 1 cảnh báo, có Frame Dropping
+    report = run_cv_pipeline_demo(output_path=tmp_path / "cv_report.json")
+    t_sum = report["tracking_summary"]
+    assert t_sum["id_switches"] == 0
+    assert t_sum["line_crossing_count"] == 2
+    assert t_sum["deduplicated_alerts_count"] == 1
+
+    s_stats = report["realtime_stream_simulation"]
+    assert s_stats["processed_frames"] > 0
+    assert s_stats["dropped_frames"] > 0
+    assert s_stats["p95_latency_ms"] < 150.0
