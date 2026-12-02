@@ -2,7 +2,13 @@ import asyncio
 import importlib.util
 import os
 from pathlib import Path
-
+from production_release_ops import (
+    DeploymentRollbackManager,
+    ImageRelease,
+    audit_prod_compose_hardening,
+    calculate_k8s_rolling_update,
+    run_production_release_demo,
+)
 import numpy as np
 import pandas as pd
 import pytest
@@ -24,6 +30,12 @@ from aiot_pkg import (
     run_async_webhooks,
     run_threaded_io_tasks,
     validate_reading,
+)
+from automation_ops_orchestrator import (
+    SecretRedactor,
+    TamperEvidentAuditLog,
+    compute_backoff_full_jitter,
+    run_scheduled_ops_demo,
 )
 from cv_clip_zeroshot import clip_zeroshot_classify
 from cv_realtime_pipeline import (
@@ -452,3 +464,73 @@ def test_cv_realtime_tracking_and_stream_pipeline(tmp_path: Path) -> None:
     assert s_stats["processed_frames"] > 0
     assert s_stats["dropped_frames"] > 0
     assert s_stats["p95_latency_ms"] < 150.0
+
+
+def test_automation_ops_orchestrator_and_audit_chain(tmp_path: Path) -> None:
+    """16. Kiểm thử Orchestrator: Secret Redaction, Backoff Jitter, Idempotency, DLQ và Audit Hash Chain."""
+    # 1. Kiểm thử che bí mật (RTSP password, Bearer token, OpenAI sk- key)
+    raw_msg = "Fail rtsp://admin:SuperPass@10.0.0.5/live with Bearer abc.def.123 and sk-live-1234567890"
+    clean_msg = SecretRedactor.sanitize(raw_msg)
+    assert "SuperPass" not in clean_msg
+    assert "abc.def.123" not in clean_msg
+    assert "sk-live-1234567890" not in clean_msg
+    assert clean_msg.count("[REDACTED]") == 3
+
+    # 2. Kiểm thử trần kẹp Exponential Backoff + Full Jitter (bài tính tay Tầng 3)
+    for k, expected_cap in [(0, 1.0), (1, 2.0), (2, 4.0), (3, 6.0)]:
+        delay = compute_backoff_full_jitter(attempt_idx=k, base_delay_s=1.0, cap_delay_s=6.0)
+        assert 0.0 <= delay <= expected_cap
+
+    # 3. Kiểm thử kịch bản điều phối tổng hợp (Retry -> Idempotent Replay -> Permanent DLQ)
+    ops_dir = tmp_path / "ops_demo"
+    report = run_scheduled_ops_demo(output_dir=ops_dir)
+    assert report["cv_first_run"]["status"] == "SUCCESS"
+    assert report["cv_first_run"]["attempts"] == 3
+    assert report["cv_idempotent_replay"]["status"] == "SKIPPED_IDEMPOTENT"
+    assert report["cv_idempotent_replay"]["attempts"] == 0
+    assert report["idp_permanent_failure"]["status"] == "FAILED_DLQ"
+    assert report["idp_permanent_failure"]["attempts"] == 1
+    assert "sk-proj" not in report["idp_permanent_failure"]["sanitized_error"]
+    assert report["dlq_count"] == 1
+    assert report["audit_chain_valid"] is True
+
+    # 4. Kiểm thử phát hiện gian lận khi sửa lén 1 ký tự trong tệp Audit Log
+    audit_file = ops_dir / "audit_chain_week7.jsonl"
+    tampered_text = audit_file.read_text(encoding="utf-8").replace("CAM-01_TRACK-42", "CAM-99_TRACK-42", 1)
+    audit_file.write_text(tampered_text, encoding="utf-8")
+    ok_after_tamper, reason = TamperEvidentAuditLog(audit_file).verify_integrity()
+    assert ok_after_tamper is False
+    assert "Tampered" in reason
+
+def test_production_release_rollback_backup_and_k8s(tmp_path: Path) -> None:
+    """17. Kiểm thử Git Flow Release/Hotfix, chặn tag :latest/CVE, Rollback, Backup DR, K8s và Compose Prod."""
+    # 1. Chặn tuyệt đối tag :latest và Image còn lỗ hổng CVE HIGH/CRITICAL đã có bản vá
+    mgr = DeploymentRollbackManager()
+    with pytest.raises(ValueError):
+        mgr.deploy(ImageRelease(tag="latest", digest="sha256:123456"))
+    with pytest.raises(ValueError):
+        mgr.deploy(
+            ImageRelease(
+                tag="v1.4.0", digest="sha256:123456", cve_high_critical_fixed=2
+            )
+        )
+
+    # 2. Kiểm chứng bài tính tay K8s Rolling Update (replicas=6, 25%/25% -> max=8, min_ready=5)
+    k8s = calculate_k8s_rolling_update(
+        replicas=6, max_surge_pct=0.25, max_unavailable_pct=0.25
+    )
+    assert k8s["max_pods_total"] == 8
+    assert k8s["min_pods_ready"] == 5
+
+    # 3. Kiểm chứng mô phỏng end-to-end: Release -> Rollback -> Hotfix -> Backup SHA-256 & RTO SLA
+    report = run_production_release_demo(output_dir=tmp_path / "prod_demo")
+    assert report["git_flow_release"]["back_merged_to_develop"] is True
+    assert report["git_flow_hotfix"]["back_merged_to_develop"] is True
+    assert report["rollback_target_tag"] == "v1.3.3"
+    assert report["final_active_tag"] == "v1.4.1"
+    assert report["backup_checksum_valid"] is True
+    assert report["dr_sla"]["meets_rto_sla"] is True
+
+    # 4. Kiểm toán tệp docker-compose.prod.yml đạt 100% tiêu chuẩn Production
+    compose_audit = audit_prod_compose_hardening("docker-compose.prod.yml")
+    assert all(compose_audit.values())
