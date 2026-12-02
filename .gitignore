@@ -26,3 +26,7 @@ idp_samples/
 .env
 .env.pilot
 secrets/
+
+daily_report_log.txt
+
+daily_report_log.txt
