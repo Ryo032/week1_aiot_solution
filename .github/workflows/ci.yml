@@ -56,13 +56,8 @@ jobs:
           docker build -t ghcr.io/ryo032/week1_aiot_solution:v1.4.2 -t ghcr.io/ryo032/week1_aiot_solution:sha-${{ github.sha }} .
 
       - name: 3. Quet lo hong Container Image (Trivy - HIGH/CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: ghcr.io/ryo032/week1_aiot_solution:v1.4.2
-          format: "table"
-          severity: "HIGH,CRITICAL"
-          ignore-unfixed: true
-          exit-code: "0"
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/aquasecurity/trivy:latest image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 ghcr.io/ryo032/week1_aiot_solution:v1.4.2
 
       - name: 4. Day Image len GitHub Container Registry (Chi chay khi Push Tag v*.*.*)
         if: startsWith(github.ref, 'refs/tags/v')
