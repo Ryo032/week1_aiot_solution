@@ -2,7 +2,13 @@ import asyncio
 import importlib.util
 import os
 from pathlib import Path
-
+from production_release_ops import (
+    DeploymentRollbackManager,
+    ImageRelease,
+    audit_prod_compose_hardening,
+    calculate_k8s_rolling_update,
+    run_production_release_demo,
+)
 import numpy as np
 import pandas as pd
 import pytest
@@ -495,3 +501,36 @@ def test_automation_ops_orchestrator_and_audit_chain(tmp_path: Path) -> None:
     ok_after_tamper, reason = TamperEvidentAuditLog(audit_file).verify_integrity()
     assert ok_after_tamper is False
     assert "Tampered" in reason
+
+def test_production_release_rollback_backup_and_k8s(tmp_path: Path) -> None:
+    """17. Kiểm thử Git Flow Release/Hotfix, chặn tag :latest/CVE, Rollback, Backup DR, K8s và Compose Prod."""
+    # 1. Chặn tuyệt đối tag :latest và Image còn lỗ hổng CVE HIGH/CRITICAL đã có bản vá
+    mgr = DeploymentRollbackManager()
+    with pytest.raises(ValueError):
+        mgr.deploy(ImageRelease(tag="latest", digest="sha256:123456"))
+    with pytest.raises(ValueError):
+        mgr.deploy(
+            ImageRelease(
+                tag="v1.4.0", digest="sha256:123456", cve_high_critical_fixed=2
+            )
+        )
+
+    # 2. Kiểm chứng bài tính tay K8s Rolling Update (replicas=6, 25%/25% -> max=8, min_ready=5)
+    k8s = calculate_k8s_rolling_update(
+        replicas=6, max_surge_pct=0.25, max_unavailable_pct=0.25
+    )
+    assert k8s["max_pods_total"] == 8
+    assert k8s["min_pods_ready"] == 5
+
+    # 3. Kiểm chứng mô phỏng end-to-end: Release -> Rollback -> Hotfix -> Backup SHA-256 & RTO SLA
+    report = run_production_release_demo(output_dir=tmp_path / "prod_demo")
+    assert report["git_flow_release"]["back_merged_to_develop"] is True
+    assert report["git_flow_hotfix"]["back_merged_to_develop"] is True
+    assert report["rollback_target_tag"] == "v1.3.3"
+    assert report["final_active_tag"] == "v1.4.1"
+    assert report["backup_checksum_valid"] is True
+    assert report["dr_sla"]["meets_rto_sla"] is True
+
+    # 4. Kiểm toán tệp docker-compose.prod.yml đạt 100% tiêu chuẩn Production
+    compose_audit = audit_prod_compose_hardening("docker-compose.prod.yml")
+    assert all(compose_audit.values())
