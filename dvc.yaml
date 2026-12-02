@@ -1,0 +1,15 @@
+stages:
+  train_and_monitor:
+    cmd: python mlops_reproducible_pipeline.py
+    deps:
+      - mlops_reproducible_pipeline.py
+    params:
+      - train.n_samples
+      - train.seed
+      - train.n_estimators
+      - train.max_depth
+      - train.min_pr_auc
+      - train.model_name
+    metrics:
+      - metrics_week7.json:
+          cache: false
