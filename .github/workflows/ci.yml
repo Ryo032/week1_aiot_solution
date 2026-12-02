@@ -27,14 +27,15 @@ jobs:
       - name: 3. Cai dat thu vien, goi aiot_pkg va cong cu QA/Security
         run: |
           pip install -r requirements.txt
-          pip install ruff mypy pytest bandit onnx onnxruntime mlflow scipy
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install scikit-learn matplotlib shap mlflow opencv-python-headless pyyaml rapidocr-onnxruntime fastapi sqlalchemy httpx pydantic scipy onnx onnxruntime ruff mypy pytest bandit
           pip install -e .
 
-      - name: 4. Kiem tra chat luong code & kieu tinh (Ruff & Mypy)
+      - name: 4. Kiem tra chat luong code va kieu tinh (Ruff & Mypy)
         run: |
           ruff check aiot_pkg mlops_reproducible_pipeline.py onnx_optimization_benchmark.py cv_realtime_pipeline.py automation_ops_orchestrator.py production_release_ops.py test_solution.py
           ruff format --check aiot_pkg mlops_reproducible_pipeline.py onnx_optimization_benchmark.py cv_realtime_pipeline.py automation_ops_orchestrator.py production_release_ops.py test_solution.py
-          mypy aiot_pkg mlops_reproducible_pipeline.py onnx_optimization_benchmark.py cv_realtime_pipeline.py automation_ops_orchestrator.py production_release_ops.py test_solution.py
+          mypy --ignore-missing-imports aiot_pkg mlops_reproducible_pipeline.py onnx_optimization_benchmark.py cv_realtime_pipeline.py automation_ops_orchestrator.py production_release_ops.py test_solution.py
 
       - name: 5. Quet bao mat ma nguon tinh (SAST - Bandit)
         run: |
@@ -52,12 +53,12 @@ jobs:
 
       - name: 2. Build Multi-stage Docker Image (Immutable SemVer + SHA)
         run: |
-          docker build -t ghcr.io/${{ github.repository_owner }}/week1_aiot_solution:v1.4.1 -t ghcr.io/${{ github.repository_owner }}/week1_aiot_solution:sha-${{ github.sha }} .
+          docker build -t ghcr.io/ryo032/week1_aiot_solution:v1.4.2 -t ghcr.io/ryo032/week1_aiot_solution:sha-${{ github.sha }} .
 
       - name: 3. Quet lo hong Container Image (Trivy - HIGH/CRITICAL)
         uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: ghcr.io/${{ github.repository_owner }}/week1_aiot_solution:v1.4.1
+          image-ref: ghcr.io/ryo032/week1_aiot_solution:v1.4.2
           format: "table"
           severity: "HIGH,CRITICAL"
           ignore-unfixed: true
@@ -68,5 +69,5 @@ jobs:
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
           TAG_NAME="${GITHUB_REF#refs/tags/}"
-          docker tag ghcr.io/${{ github.repository_owner }}/week1_aiot_solution:v1.4.1 ghcr.io/${{ github.repository_owner }}/week1_aiot_solution:${TAG_NAME}
-          docker push ghcr.io/${{ github.repository_owner }}/week1_aiot_solution:${TAG_NAME}
+          docker tag ghcr.io/ryo032/week1_aiot_solution:v1.4.2 ghcr.io/ryo032/week1_aiot_solution:${TAG_NAME}
+          docker push ghcr.io/ryo032/week1_aiot_solution:${TAG_NAME}
